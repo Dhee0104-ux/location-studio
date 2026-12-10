@@ -1190,6 +1190,118 @@
         let mapLayersCatalog = [];
         let mapLayerDefaults = {};
         let serverStadiaKey = '';
+        let appConfig = null;
+        let radarRadiusKm = 5;
+        let bridgePollIntervalMs = 2200;
+
+        async function loadAndApplyConfig() {
+            for (const base of [getBridgeHttpBase(), 'http://127.0.0.1:54326']) {
+                try {
+                    const r = await fetch(`${base}/config`);
+                    if (!r.ok) continue;
+                    const payload = await r.json();
+                    if (!payload || !payload.config) continue;
+                    appConfig = payload.config;
+                    break;
+                } catch (e) {}
+            }
+            if (!appConfig) return;
+            const ui = appConfig.ui || {};
+            const srv = appConfig.server || {};
+            const fuel = appConfig.india_fuel || {};
+            const rt = appConfig.routing || {};
+            const pat = appConfig.patrol || {};
+            const nr = appConfig.nearby_radar || {};
+            const au = appConfig.australia_fuel || {};
+
+            if (ui.app_name) {
+                document.title = ui.app_name;
+                const brandText = document.querySelector('.brand-mark span:last-child');
+                if (brandText) brandText.textContent = ui.app_name;
+            }
+            if (ui.stadia_api_key && !localStorage.getItem('locstudio_stadia_key')) {
+                serverStadiaKey = String(ui.stadia_api_key).trim();
+            }
+            if (ui.default_theme && !localStorage.getItem('locstudio_theme')) {
+                document.documentElement.setAttribute('data-theme', ui.default_theme);
+                const ti = document.getElementById('themeIcon');
+                if (ti) ti.className = ui.default_theme === 'dark' ? 'fa-solid fa-moon' : 'fa-solid fa-sun';
+            }
+            if (map && !selectedCoords && typeof ui.default_map_lat === 'number' && typeof ui.default_map_lng === 'number') {
+                map.setView([ui.default_map_lat, ui.default_map_lng], Number(ui.default_map_zoom || 5));
+            }
+            if (ui.default_range_ring_m !== undefined) {
+                const rr = document.getElementById('rangeRingSelect');
+                if (rr && Array.from(rr.options).some(o => Number(o.value) === Number(ui.default_range_ring_m))) {
+                    rr.value = String(ui.default_range_ring_m);
+                    updateRangeRingPosition();
+                }
+            }
+
+            if (typeof srv.bridge_poll_ms === 'number') {
+                bridgePollIntervalMs = Math.max(800, srv.bridge_poll_ms);
+            }
+            const bridgeChk = document.getElementById('bridgePollChk');
+            if (bridgeChk && typeof srv.auto_route_incoming_shares === 'boolean') {
+                bridgeChk.checked = srv.auto_route_incoming_shares;
+            }
+
+            if (fuel.default_country) fuelCountry = fuel.default_country === 'AU' ? 'AU' : 'IN';
+            if (fuel.default_fuel_type) indiaFuelType = String(fuel.default_fuel_type).toLowerCase();
+            if (fuel.default_radius_km !== undefined) {
+                const rSel = document.getElementById('indiaRadiusSelect');
+                if (rSel && Array.from(rSel.options).some(o => Number(o.value) === Number(fuel.default_radius_km))) {
+                    rSel.value = String(fuel.default_radius_km);
+                }
+            }
+            const afChk = document.getElementById('indiaAutoFollowChk');
+            if (afChk && typeof fuel.auto_follow_pin === 'boolean') afChk.checked = fuel.auto_follow_pin;
+
+            if (rt.default_profile) {
+                const pBtn = document.querySelector(`#routeProfileChips .chip[onclick*="'${rt.default_profile}'"]`);
+                if (pBtn) setRouteProfile(rt.default_profile, pBtn);
+            }
+            if (typeof rt.default_speed_kmh === 'number') {
+                setSpeed(Math.max(1, Math.min(180, rt.default_speed_kmh)));
+            }
+            if (rt.default_playback_mode) {
+                const mBtn = document.querySelector(`#playbackModeChips .chip[onclick*="'${rt.default_playback_mode}'"]`);
+                if (mBtn) setPlaybackMode(rt.default_playback_mode, mBtn);
+            }
+            const chkMap = [
+                ['autoStartSimChk', rt.auto_start_route],
+                ['naturalDriftChk', rt.natural_drift],
+                ['autoStopOnFinishChk', rt.auto_stop_on_arrival],
+                ['arrivalChimeChk', rt.arrival_chime],
+            ];
+            chkMap.forEach(([id, val]) => {
+                const el = document.getElementById(id);
+                if (el && typeof val === 'boolean') el.checked = val;
+            });
+
+            if (pat.default_patrol_radius_m !== undefined) {
+                const pr = document.getElementById('patrolRadiusSelect');
+                if (pr && Array.from(pr.options).some(o => Number(o.value) === Number(pat.default_patrol_radius_m))) {
+                    pr.value = String(pat.default_patrol_radius_m);
+                }
+            }
+            if (typeof pat.default_dwell_sec === 'number') {
+                const dw = document.getElementById('itineraryDwellSec');
+                if (dw) dw.value = String(Math.max(1, pat.default_dwell_sec));
+            }
+            if (typeof nr.radar_radius_km === 'number') {
+                radarRadiusKm = Math.max(1, Math.min(30, nr.radar_radius_km));
+            }
+            if (au.default_au_region) currentFuelRegion = String(au.default_au_region);
+            if (au.default_au_grade) currentFuelType = String(au.default_au_grade);
+
+            if (ui.default_tab && ['teleport', 'routes', 'history', 'fuel'].includes(ui.default_tab)) {
+                const params = new URLSearchParams(window.location.search);
+                if (!params.get('dest') && !params.get('destination')) {
+                    switchTab(ui.default_tab);
+                }
+            }
+        }
 
         (function migrateLegacyStorage() {
             const keyMap = [
@@ -3642,7 +3754,7 @@
             const chk = document.getElementById('bridgePollChk');
             if (!chk || chk.checked) {
                 pollShareBridgeOnce();
-                bridgePollTimer = setInterval(pollShareBridgeOnce, 2200);
+                bridgePollTimer = setInterval(pollShareBridgeOnce, bridgePollIntervalMs);
             } else {
                 const pill = document.getElementById('bridgeStatusPill');
                 if (pill) { pill.className = 'bridge-pill'; pill.textContent = 'Paused'; }
@@ -3708,15 +3820,17 @@
             ]);
         }
 
-        document.addEventListener('DOMContentLoaded', () => {
+        document.addEventListener('DOMContentLoaded', async () => {
             initMap();
             renderFavorites();
             renderSavedRoutes();
             populateDevices();
-            hydrateStatus().then(() => setFuelCountry('IN'));
+            await loadAndApplyConfig();
+            hydrateStatus().then(() => setFuelCountry(fuelCountry));
+            const priceIntervalMs = Math.max(15000, Number(appConfig?.india_fuel?.ui_price_refresh_ms || 60000));
             indiaFuelLiveTimer = setInterval(() => {
                 if (fuelCountry === 'IN') refreshIndiaPrices(false);
-            }, 60000);
+            }, priceIntervalMs);
 
             ['startPlaceInput', 'startCoordsInput', 'destPlaceInput', 'destCoordsInput'].forEach((id) => {
                 const el = document.getElementById(id);
@@ -3970,7 +4084,7 @@
             let data = null;
             for (const base of [getBridgeHttpBase(), 'http://127.0.0.1:54326']) {
                 try {
-                    const r = await fetch(`${base}/nearby_places?lat=${encodeURIComponent(center.lat)}&lng=${encodeURIComponent(center.lng)}&radius_km=5&category=${encodeURIComponent(category)}`);
+                    const r = await fetch(`${base}/nearby_places?lat=${encodeURIComponent(center.lat)}&lng=${encodeURIComponent(center.lng)}&radius_km=${encodeURIComponent(radarRadiusKm)}&category=${encodeURIComponent(category)}`);
                     if (r.ok) { data = await r.json(); break; }
                 } catch (e) {}
             }

@@ -1,9 +1,11 @@
 """Lightweight CORS-enabled local HTTP bridge for Location Studio Share -> Auto-Route."""
 
 import argparse
+import configparser
 import html as html_lib
 import json
 import math
+import os
 import re
 import socket
 import threading
@@ -16,7 +18,101 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 LOCK = threading.Lock()
 PENDING_ITEMS = []
 INDIA_FUEL_CACHE = {}  # key: fuel_type -> {"ts": float, "source": str, "cities": {norm: {...}}, "list": [...]}
-INDIA_FUEL_TTL_SEC = 600
+
+
+def _coerce_cfg_value(raw):
+    v = str(raw).strip()
+    low = v.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    if re.fullmatch(r"-?\d+", v):
+        try:
+            return int(v)
+        except ValueError:
+            pass
+    if re.fullmatch(r"-?\d+\.\d+", v):
+        try:
+            return float(v)
+        except ValueError:
+            pass
+    return v
+
+
+def load_app_config():
+    """Load configuration from repo .config and optional ~/.geoport/.config."""
+    defaults = {
+        "server": {
+            "main_port": 54325,
+            "bridge_host": "0.0.0.0",
+            "bridge_port": 54326,
+            "bridge_poll_ms": 2200,
+            "auto_route_incoming_shares": True,
+        },
+        "ui": {
+            "app_name": "Location Studio",
+            "default_theme": "dark",
+            "default_tab": "teleport",
+            "default_map_lat": 20.5937,
+            "default_map_lng": 78.9629,
+            "default_map_zoom": 5,
+            "default_range_ring_m": 0,
+            "stadia_api_key": "",
+        },
+        "india_fuel": {
+            "default_country": "IN",
+            "default_fuel_type": "petrol",
+            "fallback_city": "New Delhi",
+            "fallback_state": "Delhi",
+            "default_radius_km": 5,
+            "auto_follow_pin": True,
+            "price_cache_ttl_sec": 600,
+            "ui_price_refresh_ms": 60000,
+            "max_stations": 15,
+        },
+        "routing": {
+            "default_profile": "foot",
+            "default_speed_kmh": 6,
+            "auto_start_route": True,
+            "default_playback_mode": "once",
+            "natural_drift": False,
+            "auto_stop_on_arrival": False,
+            "arrival_chime": True,
+        },
+        "patrol": {
+            "default_patrol_radius_m": 500,
+            "default_dwell_sec": 5,
+        },
+        "nearby_radar": {
+            "radar_radius_km": 5,
+            "radar_max_results": 15,
+        },
+        "australia_fuel": {
+            "default_au_region": "QLD",
+            "default_au_grade": "U98",
+        },
+        "network": {
+            "http_timeout_sec": 10,
+            "max_pending_shares": 20,
+        },
+    }
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), ".config"),
+        os.path.join(os.path.expanduser("~"), ".geoport", ".config"),
+    ]
+    cp = configparser.ConfigParser(interpolation=None)
+    loaded_files = cp.read([p for p in candidates if os.path.isfile(p)], encoding="utf-8")
+    for sec in cp.sections():
+        bucket = defaults.setdefault(sec, {})
+        for k, val in cp.items(sec):
+            bucket[k] = _coerce_cfg_value(val)
+    defaults["_files"] = loaded_files
+    return defaults
+
+
+APP_CONFIG = load_app_config()
+INDIA_FUEL_TTL_SEC = int(APP_CONFIG["india_fuel"].get("price_cache_ttl_sec", 600))
 
 CITY_ALIASES = {
     "bengaluru": "bangalore",
@@ -162,7 +258,8 @@ def _norm_city_name(name):
     return CITY_ALIASES.get(c, c)
 
 
-def _fetch_html(url, timeout=10):
+def _fetch_html(url, timeout=None):
+    to = float(timeout or APP_CONFIG["network"].get("http_timeout_sec", 10))
     req = urllib.request.Request(
         url,
         headers={
@@ -170,7 +267,7 @@ def _fetch_html(url, timeout=10):
             "Accept": "text/html,application/xhtml+xml,*/*",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=to) as resp:
         return resp.read().decode("utf-8", errors="ignore")
 
 
@@ -343,7 +440,7 @@ def _infer_fuel_brand(raw_name, extra):
     return ""
 
 
-def _search_nominatim_places(lat, lng, radius_km, search_terms, default_name="Place", default_brand="Place", infer_fuel=False):
+def _search_nominatim_places(lat, lng, radius_km, search_terms, default_name="Place", default_brand="Place", infer_fuel=False, max_results=15):
     delta_lat = max(0.02, min(0.25, radius_km / 111.0))
     delta_lng = max(0.02, min(0.25, radius_km / max(20.0, 111.0 * math.cos(math.radians(lat)))))
     viewbox = f"{lng - delta_lng:.5f},{lat + delta_lat:.5f},{lng + delta_lng:.5f},{lat - delta_lat:.5f}"
@@ -389,22 +486,24 @@ def _search_nominatim_places(lat, lng, radius_km, search_terms, default_name="Pl
                 "city": addr.get("city") or addr.get("town") or addr.get("state_district") or "",
                 "postcode": addr.get("postcode", ""),
             }
-        if len(seen) >= 12:
+        if len(seen) >= max_results:
             break
 
-    return sorted(seen.values(), key=lambda x: x["distance_km"])[:15]
+    return sorted(seen.values(), key=lambda x: x["distance_km"])[:max_results]
 
 
 def search_india_fuel_stations(lat, lng, radius_km=6.0, query_type="fuel"):
     qt = (query_type or "fuel").strip().lower()
     terms = NEARBY_CATEGORY_TERMS["cng"] if qt == "cng" else NEARBY_CATEGORY_TERMS["petrol"]
-    return _search_nominatim_places(lat, lng, radius_km, terms, default_name="Petrol Station", default_brand="Fuel Pump", infer_fuel=True)
+    limit = max(1, min(30, int(APP_CONFIG["india_fuel"].get("max_stations", 15))))
+    return _search_nominatim_places(lat, lng, radius_km, terms, default_name="Petrol Station", default_brand="Fuel Pump", infer_fuel=True, max_results=limit)
 
 
 def search_nearby_places(lat, lng, radius_km=5.0, category="metro"):
     cat = (category or "metro").strip().lower()
     terms = NEARBY_CATEGORY_TERMS.get(cat, [cat])
-    return _search_nominatim_places(lat, lng, radius_km, terms, default_name=cat.title(), default_brand=cat.title(), infer_fuel=(cat in ("petrol", "cng")))
+    limit = max(1, min(30, int(APP_CONFIG["nearby_radar"].get("radar_max_results", 15))))
+    return _search_nominatim_places(lat, lng, radius_km, terms, default_name=cat.title(), default_brand=cat.title(), infer_fuel=(cat in ("petrol", "cng")), max_results=limit)
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
@@ -444,14 +543,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "autostart": bool(autostart),
             "created_at": time.time(),
         }
+        max_q = max(5, int(APP_CONFIG["network"].get("max_pending_shares", 20)))
         with LOCK:
             PENDING_ITEMS.append(item)
-            if len(PENDING_ITEMS) > 20:
-                del PENDING_ITEMS[:-20]
+            if len(PENDING_ITEMS) > max_q:
+                del PENDING_ITEMS[:-max_q]
         return item
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/config":
+            global APP_CONFIG, INDIA_FUEL_TTL_SEC
+            APP_CONFIG = load_app_config()
+            INDIA_FUEL_TTL_SEC = int(APP_CONFIG["india_fuel"].get("price_cache_ttl_sec", 600))
+            self._send_json(200, {"ok": True, "config": APP_CONFIG})
+            return
+
         if parsed.path == "/health":
             all_ips, hotspot_ip, lan_ip = get_candidate_ips()
             self._send_json(
@@ -526,7 +633,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     matched_by = "state"
 
             if not selected and (data.get("list") or data.get("states_list")):
-                selected = cities_map.get("new delhi") or (data.get("list") or data.get("states_list"))[0]
+                fb_city = _norm_city_name(APP_CONFIG["india_fuel"].get("fallback_city", "New Delhi"))
+                selected = cities_map.get(fb_city) or cities_map.get("new delhi") or (data.get("list") or data.get("states_list"))[0]
                 matched_by = "default"
 
             self._send_json(
@@ -598,92 +706,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "remaining": len(PENDING_ITEMS)})
             return
 
-        if parsed.path == "/india_fuel/prices":
-            qs = urllib.parse.parse_qs(parsed.query)
-            fuel_type = (qs.get("fuel") or ["petrol"])[0]
-            city_query = (qs.get("city") or [""])[0].strip()
-            state_query = (qs.get("state") or [""])[0].strip()
-            force_refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
-            data = get_india_fuel_prices(fuel_type, force_refresh=force_refresh)
-            cities_map = data.get("cities", {})
-            states_map = data.get("states", {})
-            selected = None
-            matched_by = "default"
-
-            if city_query:
-                norm_q = _norm_city_name(city_query)
-                selected = cities_map.get(norm_q) or states_map.get(norm_q)
-                if selected:
-                    matched_by = "city"
-                else:
-                    for k, v in cities_map.items():
-                        if norm_q in k or k in norm_q:
-                            selected = v
-                            matched_by = "city"
-                            break
-
-            if not selected and state_query:
-                norm_st = _norm_city_name(state_query)
-                selected = states_map.get(norm_st)
-                if not selected:
-                    for k, v in states_map.items():
-                        if norm_st in k or k in norm_st:
-                            selected = v
-                            break
-                if not selected:
-                    cap = STATE_CAPITAL_FALLBACK.get(norm_st)
-                    if cap:
-                        selected = cities_map.get(cap)
-                if selected:
-                    matched_by = "state"
-
-            if not selected and (data.get("list") or data.get("states_list")):
-                selected = cities_map.get("new delhi") or (data.get("list") or data.get("states_list"))[0]
-                matched_by = "default"
-
-            self._send_json(
-                200,
-                {
-                    "ok": bool(data.get("list") or data.get("states_list")),
-                    "fuel": data.get("fuel"),
-                    "unit": data.get("unit"),
-                    "updated_at": data.get("updated_at"),
-                    "count": data.get("count", 0),
-                    "state_count": data.get("state_count", 0),
-                    "matched_by": matched_by,
-                    "selected": selected,
-                    "cities": data.get("list", []),
-                    "states": data.get("states_list", []),
-                },
-            )
-            return
-
-        if parsed.path in ("/india_fuel/stations", "/nearby_places"):
-            qs = urllib.parse.parse_qs(parsed.query)
-            try:
-                lat = float((qs.get("lat") or ["28.6139"])[0])
-                lng = float((qs.get("lng") or ["77.2090"])[0])
-                radius_km = max(1.0, min(30.0, float((qs.get("radius_km") or ["5"])[0])))
-            except ValueError:
-                self._send_json(400, {"ok": False, "error": "Invalid lat/lng"})
-                return
-            if parsed.path == "/india_fuel/stations":
-                query_type = (qs.get("fuel") or ["petrol"])[0]
-                places = search_india_fuel_stations(lat, lng, radius_km=radius_km, query_type=query_type)
-                self._send_json(200, {"ok": True, "lat": lat, "lng": lng, "radius_km": radius_km, "count": len(places), "stations": places})
-            else:
-                cat = (qs.get("category") or ["metro"])[0]
-                places = search_nearby_places(lat, lng, radius_km=radius_km, category=cat)
-                self._send_json(200, {"ok": True, "category": cat, "lat": lat, "lng": lng, "radius_km": radius_km, "count": len(places), "places": places})
-            return
-
         self._send_json(404, {"ok": False, "error": "Not found"})
 
 
 def main():
+    default_host = str(APP_CONFIG["server"].get("bridge_host", "0.0.0.0"))
+    default_port = int(APP_CONFIG["server"].get("bridge_port", 54326))
     parser = argparse.ArgumentParser(description="Location Studio Share Bridge")
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=54326)
+    parser.add_argument("--host", default=default_host)
+    parser.add_argument("--port", type=int, default=default_port)
     args = parser.parse_args()
     srv = ThreadingHTTPServer((args.host, args.port), BridgeHandler)
     lan = get_lan_ip()
